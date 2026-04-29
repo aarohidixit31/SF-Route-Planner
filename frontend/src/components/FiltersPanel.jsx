@@ -32,10 +32,16 @@ export default function FiltersPanel({
     })
   }
 
-  const handleOptimize = () => {
-    if (!routeId) return
-    onOptimize(routeId, parseInt(numRoutes) || 3, parseInt(minOrders) || 1)
-  }
+const handleOptimize = () => {
+  if (!routeId) return
+  onOptimize(
+    routeId,
+    parseInt(numRoutes)  || 3,
+    parseInt(minOrders)  || 1,
+    parseFloat(radiusKm) || 5,
+    afterDate ? afterDate.toISOString().slice(0, 10) : null,
+  )
+}
 
   return (
     <div className="fp-root">

@@ -16,15 +16,15 @@ from typing import List, Dict, Any, Optional
 
 REDASH_BASE_URL = os.getenv("REDASH_BASE_URL", "https://analytics.sidsfarm.in")
 REDASH_API_KEY  = os.getenv("REDASH_API_KEY", "7mQIUnFTsoG2B7U7C63aUufKeLQ3Hofz184pvT8G")
-POLL_INTERVAL   = 1.0   # was 2.0 — halved for faster job completion detection
-MAX_POLLS       = 60    # 60 × 1s = 60s max wait (was 40 × 2s = 80s, but feels faster)
+POLL_INTERVAL   = 2.0
+MAX_POLLS       = 40    # 80s max — Redash cold queries can take 20-25s
 QUERY_ID        = int(os.getenv("REDASH_CUSTOMER_QUERY_ID", "3080"))
 
 # ── In-memory result cache ────────────────────────────────────────────────────
 # Key: (min_orders, start_date)  →  (timestamp, rows)
 # Avoids hitting Redash at all when the same params are requested within TTL.
 _CACHE: Dict[tuple, tuple] = {}
-CACHE_TTL = int(os.getenv("REDASH_CACHE_TTL", "600"))  # seconds, default 10 min
+CACHE_TTL = int(os.getenv("REDASH_CACHE_TTL", "3600"))  # 1 hour — Redash won't re-run SQL within this window
 
 
 def _cache_key(min_orders: int, start_date: str) -> tuple:
@@ -69,18 +69,27 @@ class RedashService:
         start_date: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
 
-        key = _cache_key(min_orders, start_date or "")
+        # Always cache by min_orders only — date filtering done in Python below.
+        # This means one Redash fetch covers ALL date filter combinations.
+        key = _cache_key(min_orders, "")
 
-        # 1. Check in-memory cache first — instant return
         cached = _cache_get(key)
         if cached is not None:
+            # Apply date filter in Python on the cached rows — instant
+            if start_date:
+                filtered = [
+                    r for r in cached
+                    if r.get("last_order_date", "") >= start_date
+                ]
+                print(f"[Redash] 📅 Date filter '{start_date}' → {len(filtered)}/{len(cached)} rows")
+                return filtered
             return cached
 
-        # 2. Hit Redash
+        # Cache miss — fetch from Redash without date filter (get everything)
         rows = await self._run_query(
             query_id=QUERY_ID,
             min_orders=min_orders,
-            start_date=start_date or "",
+            start_date="",   # always fetch all, filter in Python
         )
         print(f"[Redash] Raw rows returned: {len(rows)}")
         if rows:
@@ -90,9 +99,17 @@ class RedashService:
         valid_count = sum(1 for c in normalised if c["_has_coords"])
         print(f"[Redash] Rows with valid coords: {valid_count}")
 
-        # 3. Store in cache for next call
         if normalised:
             _cache_set(key, normalised)
+
+        # Apply date filter on freshly fetched rows
+        if start_date:
+            filtered = [
+                r for r in normalised
+                if r.get("last_order_date", "") >= start_date
+            ]
+            print(f"[Redash] 📅 Date filter '{start_date}' → {len(filtered)}/{len(normalised)} rows")
+            return filtered
 
         return normalised
 
@@ -114,6 +131,13 @@ class RedashService:
         min_orders: int,
         start_date: str,
     ) -> List[Dict[str, Any]]:
+
+        # Validate date format — reject anything that isn't YYYY-MM-DD or empty
+        # This prevents Redash SQL errors from bad values like "string" or "null"
+        import re
+        if start_date and not re.match(r'^\d{4}-\d{2}-\d{2}$', start_date):
+            print(f"[Redash] ⚠️  Invalid start_date '{start_date}' — ignoring, using empty")
+            start_date = ""
 
         async with httpx.AsyncClient(timeout=90.0) as client:
 

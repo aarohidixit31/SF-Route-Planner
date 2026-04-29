@@ -1,14 +1,22 @@
 import axios from 'axios'
 
 const api = axios.create({
-  // Use env var if set (absolute URL), otherwise use Vite proxy (/api)
   baseURL: import.meta.env.VITE_API_BASE || '/api',
-  timeout: 60000,
+  timeout: 120000,  // 2 min — cold Redash + GraphHopper can take 90s+
+})
+
+api.interceptors.request.use((config) => {
+  console.log(`[API] ${config.method?.toUpperCase()} ${config.baseURL}${config.url}`, config.data || '')
+  return config
 })
 
 api.interceptors.response.use(
-  (res) => res,
+  (res) => {
+    console.log(`[API] ✅ ${res.config.url} →`, res.data)
+    return res
+  },
   (err) => {
+    console.error(`[API] ❌ ${err.config?.url}`, err.response?.status, err.response?.data || err.message)
     const message =
       err.response?.data?.detail ||
       err.response?.data?.message ||

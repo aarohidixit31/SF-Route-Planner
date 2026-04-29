@@ -17,10 +17,10 @@ export default function App() {
   const [showModal,    setShowModal]    = useState(false)
   const [selectedOpt,  setSelectedOpt]  = useState(null)
 
-  const handleOptimize = useCallback(async (routeId, numRoutes, minOrders) => {
-    const opts = await runOptimize(routeId, numRoutes, minOrders)
-    if (opts.length > 0) setShowModal(true)
-  }, [runOptimize])
+const handleOptimize = useCallback(async (routeId, numRoutes, minOrders, radiusKm, afterDate) => {
+  const opts = await runOptimize(routeId, numRoutes, minOrders, radiusKm, afterDate)
+  if (opts.length > 0) setShowModal(true)
+}, [runOptimize])
 
   const handleSelectOpt = (route) => {
     setSelectedOpt(route)
@@ -44,11 +44,11 @@ export default function App() {
             <span>Route Intelligence</span>
           </div>
 
-          {/* <div className="topbar-chips">
+          <div className="topbar-chips">
             <span className="chip">GraphHopper</span>
             <span className="chip">OR-Tools</span>
             <span className="chip">OSM Leaflet</span>
-          </div> */}
+          </div>
 
           <div style={{ flex: 1 }} />
 

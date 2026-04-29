@@ -50,8 +50,12 @@ export function useRouteAnalysis() {
     setOptimizedRoutes([])
     try {
       const result = await analyzeRoute(filters)
+      console.log('[Analysis] Result received:', result)
+      console.log('[Analysis] on_route_customers:', result?.on_route_customers?.length)
+      console.log('[Analysis] profitability:', result?.profitability)
       setAnalysisResult(result)
     } catch (e) {
+      console.error('[Analysis] Error:', e)
       addToast(`Analysis failed: ${e.message}`)
     } finally {
       setAnalyzing(false)
@@ -59,20 +63,26 @@ export function useRouteAnalysis() {
   }, [addToast])
 
   // ── Optimize ──────────────────────────────────────────────────────
-  const runOptimize = useCallback(async (route_id, num_routes, min_orders) => {
-    setOptimizing(true)
-    try {
-      const result = await optimizeRoute({ route_id, num_routes, min_orders })
-      const opts = result.optimized_routes || []
-      setOptimizedRoutes(opts)
-      return opts
-    } catch (e) {
-      addToast(`Optimization failed: ${e.message}`)
-      return []
-    } finally {
-      setOptimizing(false)
-    }
-  }, [addToast])
+const runOptimize = useCallback(async (route_id, num_routes, min_orders, radius_km, after_date) => {
+  setOptimizing(true)
+  try {
+    const result = await optimizeRoute({
+      route_id,
+      num_routes,
+      min_orders,
+      radius_km:  radius_km  ?? 5,
+      after_date: after_date ?? null,
+    })
+    const opts = result.optimized_routes || []
+    setOptimizedRoutes(opts)
+    return opts
+  } catch (e) {
+    addToast(`Optimization failed: ${e.message}`)
+    return []
+  } finally {
+    setOptimizing(false)
+  }
+}, [addToast])
 
   return {
     routes, routesLoading, loadRoutes,

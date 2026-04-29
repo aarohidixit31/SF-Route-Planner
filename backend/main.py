@@ -13,9 +13,12 @@ Endpoints:
   POST /api/analyze-route         → full analysis pipeline
   POST /api/optimize-route        → VRP optimization (OR-Tools)
 """
+import asyncio
 import math
 import os
-from datetime import datetime
+import re
+import statistics
+from datetime import datetime, date, timedelta
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -54,6 +57,37 @@ vrp_solver  = VRPSolver()
 profit_svc  = ProfitabilityService()
 
 
+# ── Startup: warm customer cache so first user never waits ────────────
+@app.on_event("startup")
+async def on_startup():
+    asyncio.create_task(_cache_warmer())
+
+
+async def _cache_warmer():
+    """Pre-warm the most common query combinations on boot, then refresh every 30 min."""
+    ninety_days_ago = (date.today() - timedelta(days=90)).isoformat()
+    combos = [
+        (1, ""),
+        (1, ninety_days_ago),
+    ]
+    while True:
+        for min_orders, start_date in combos:
+            try:
+                rows = await redash.fetch_customers(
+                    min_orders=min_orders, start_date=start_date
+                )
+                print(f"[Cache] ✅ Warmed key=({min_orders}, '{start_date}') → {len(rows)} rows")
+            except Exception as e:
+                print(f"[Cache] ❌ Warm failed for ({min_orders}, '{start_date}'): {e}")
+        await asyncio.sleep(1800)
+
+
+# ── Shutdown: close persistent HTTP client ────────────────────────────
+@app.on_event("shutdown")
+async def on_shutdown():
+    await graphhopper.close()
+
+
 # ══════════════════════════════════════════════════════════════════════ #
 #  Health                                                                #
 # ══════════════════════════════════════════════════════════════════════ #
@@ -61,6 +95,7 @@ profit_svc  = ProfitabilityService()
 @app.get("/")
 def root():
     return {"status": "ok"}
+
 
 @app.get("/health", tags=["System"])
 async def health():
@@ -134,11 +169,12 @@ async def get_customers(
 async def analyze_route(req: RouteAnalysisRequest):
     """
     Full analysis pipeline:
-    1. Load route waypoints from CSV
-    2. Fetch ALL eligible customers from Redash once (cached)
-    3. Compute road distances via GraphHopper (Haversine fallback)
-    4. Classify each customer as on_route or off_route by road radius
-    5. Calculate route profitability using the cost model
+    1. Load + deduplicate route waypoints from CSV
+    2. Fetch ALL customers from Redash (cached)
+    3. Split into route_customers (assigned) vs other_customers
+    4. Classify assigned customers as on_route / off_route by radius
+    4b. Find nearby_eligible: other-route customers physically within radius
+    5. Profitability from assigned route_customers
     """
     # ── 1. Route from CSV ──────────────────────────────────────────────
     route = get_route_by_id(req.route_id)
@@ -154,58 +190,92 @@ async def analyze_route(req: RouteAnalysisRequest):
             detail=f"Route '{req.route_id}' has no waypoints in the CSV",
         )
 
-    # ── 2. Single Redash fetch (hits cache on repeat calls) ───────────
-    # FIX: was called twice (once for eligible, once for route_customers)
-    # Now fetched once and split in Python — second call is free either way
-    # thanks to RedashService cache, but one network round-trip is cleaner.
+    # Deduplicate + outlier filter (removes rogue GPS like BLR point in HYD route)
+    raw_lats = [p["lat"] for p in route_points]
+    raw_lngs = [p["lng"] for p in route_points]
+    med_lat  = statistics.median(raw_lats)
+    med_lng  = statistics.median(raw_lngs)
+
+    seen = set()
+    unique_points = []
+    outliers = 0
+    for p in route_points:
+        if abs(p["lat"] - med_lat) > 0.5 or abs(p["lng"] - med_lng) > 0.5:
+            outliers += 1
+            continue
+        key = (round(p["lat"], 4), round(p["lng"], 4))
+        if key not in seen:
+            seen.add(key)
+            unique_points.append(p)
+
+    route_points = unique_points
+    print(f"[Analyze] Route {req.route_id}: {len(route['waypoints'])} raw → "
+          f"{len(route_points)} unique waypoints ({outliers} outliers removed)")
+
+    if not route_points:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Route '{req.route_id}' has no valid waypoints after outlier filtering",
+        )
+
+    # ── 2. Single Redash fetch ─────────────────────────────────────────
+    after_date = req.after_date
+    if after_date and not re.match(r'^\d{4}-\d{2}-\d{2}$', str(after_date)):
+        print(f"[Analyze] ⚠️  Invalid after_date '{after_date}' — ignoring")
+        after_date = None
+
     try:
         all_customers = await redash.fetch_customers(
             min_orders=req.min_orders,
-            start_date=req.after_date,
+            start_date=after_date,
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Redash error: {e}")
 
-    route_id_str = str(req.route_id)
+    route_id_str = str(req.route_id).strip()
+    print(f"[DEBUG] req.route_id='{route_id_str}'")
+    print(f"[DEBUG] Sample Redash current_route_ids: {list({str(c.get('current_route_id', '')) for c in all_customers[:500]})[:15]}")
 
-    # Split in one pass — avoids iterating the list 3 times
-    route_customers: list = []
-    eligible:        list = []
+    # Split: assigned to THIS route vs everyone else
+    route_customers = []
+    other_customers = []
     for c in all_customers:
         if not c["_has_coords"]:
             continue
-        if c["current_route_id"] == route_id_str:
+        cid = str(c.get("current_route_id") or "").strip()
+        if cid == route_id_str:
             route_customers.append(c)
         else:
-            eligible.append(c)
+            other_customers.append(c)
 
-    # ── 3 & 4. Classify eligible customers by road distance ────────────
-    on_route:  list = []
-    off_route: list = []
+    print(f"[Analyze] route_id='{route_id_str}' → "
+          f"{len(route_customers)} assigned, {len(other_customers)} others, "
+          f"{len(all_customers)} total")
 
-    for cust in eligible:
+    if not route_customers and all_customers:
+        sample_ids = list({str(c.get("current_route_id")) for c in all_customers[:200]})[:10]
+        print(f"[Analyze] ⚠️  Sample current_route_ids in Redash: {sample_ids}")
+
+    # ── 3 & 4. Classify assigned customers as on_route / off_route ─────
+    on_route  = []
+    off_route = []
+
+    for cust in route_customers:
         clat, clng = cust["latitude"], cust["longitude"]
-
-        # Nearest waypoint by aerial distance (cheap pre-filter)
         nearest = min(
             route_points,
             key=lambda p: _haversine_km(clat, clng, p["lat"], p["lng"]),
         )
         aerial_km = _haversine_km(clat, clng, nearest["lat"], nearest["lng"])
 
-        # 3× buffer: skip GraphHopper call for clearly out-of-range customers
-        if aerial_km > req.radius_km * 3:
-            off_route.append({
-                **_public(cust),
-                "road_distance_km": round(aerial_km, 2),
-                "classification":   "off_route",
-            })
-            continue
+        # Use GH only if aerially close enough to matter
+        if aerial_km <= req.radius_km * 1.5:
+            road_km = await graphhopper.road_distance(
+                clat, clng, nearest["lat"], nearest["lng"]
+            )
+        else:
+            road_km = aerial_km * 1.3
 
-        # Road distance via GraphHopper (with Haversine fallback built-in)
-        road_km = await graphhopper.road_distance(
-            clat, clng, nearest["lat"], nearest["lng"]
-        )
         cls = "on_route" if road_km <= req.radius_km else "off_route"
         entry = {
             **_public(cust),
@@ -214,7 +284,51 @@ async def analyze_route(req: RouteAnalysisRequest):
         }
         (on_route if cls == "on_route" else off_route).append(entry)
 
-    # ── 5. Profitability ───────────────────────────────────────────────
+    print(f"[Analyze] Assigned customers: {len(on_route)} on-route, "
+          f"{len(off_route)} off-route")
+
+    # ── 4b. Nearby eligible: other-route customers within radius ───────
+    # BBox pre-filter first to avoid looping 53k customers
+    bbox_others    = graphhopper.bbox_filter(other_customers, route_points, req.radius_km)
+    nearby_eligible = []
+    GH_THRESHOLD   = req.radius_km * 1.5
+
+    print(f"[Analyze] BBox: {len(other_customers)} others → {len(bbox_others)} after filter")
+
+    for cust in bbox_others:
+        clat, clng = cust["latitude"], cust["longitude"]
+        nearest = min(
+            route_points,
+            key=lambda p: _haversine_km(clat, clng, p["lat"], p["lng"]),
+        )
+        aerial_km = _haversine_km(clat, clng, nearest["lat"], nearest["lng"])
+
+        # Hard cutoff — definitely outside radius
+        if aerial_km > req.radius_km * 2.5:
+            continue
+
+        if aerial_km <= GH_THRESHOLD:
+            road_km = await graphhopper.road_distance(
+                clat, clng, nearest["lat"], nearest["lng"]
+            )
+        else:
+            road_km = aerial_km * 1.3
+
+        if road_km <= req.radius_km:
+            nearby_eligible.append({
+                **_public(cust),
+                "road_distance_km": round(road_km, 2),
+                "classification":   "nearby_eligible",
+            })
+
+    # Sort by proximity, cap at 100
+    nearby_eligible.sort(key=lambda x: x["road_distance_km"])
+    nearby_eligible = nearby_eligible[:100]
+
+    print(f"[Analyze] Nearby eligible (other routes, within radius): "
+          f"{len(nearby_eligible)}")
+
+    # ── 5. Profitability — based on assigned route_customers ───────────
     total_revenue     = sum(c["total_revenue"] for c in route_customers)
     total_orders      = sum(c["total_orders"]  for c in route_customers)
     total_distance_km = await graphhopper.route_total_distance(route_points)
@@ -233,6 +347,7 @@ async def analyze_route(req: RouteAnalysisRequest):
         "waypoints":            route_points,
         "on_route_customers":   on_route,
         "off_route_customers":  off_route,
+        "nearby_eligible":      nearby_eligible,
         "profitability":        profitability,
         "total_distance_km":    round(total_distance_km, 2),
         "route_customer_count": len(route_customers),
@@ -247,7 +362,7 @@ async def analyze_route(req: RouteAnalysisRequest):
 async def optimize_route(req: OptimizeRouteRequest):
     """
     VRP optimization:
-    1. Pool = existing route customers + top-50 eligible nearby (by revenue)
+    1. Pool = existing route customers + top-50 geo-local eligible (by revenue)
     2. Build NxN distance matrix via GraphHopper (Haversine fallback)
     3. Solve with OR-Tools (greedy fallback if not installed)
     4. Return N optimized route options each with full profitability data
@@ -259,7 +374,6 @@ async def optimize_route(req: OptimizeRouteRequest):
             detail=f"Route '{req.route_id}' not found in routes_data.csv",
         )
 
-    # FIX: pass after_date from request if present (was hardcoded to None)
     try:
         all_customers = await redash.fetch_customers(
             min_orders=req.min_orders,
@@ -268,18 +382,29 @@ async def optimize_route(req: OptimizeRouteRequest):
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Redash error: {e}")
 
-    route_id_str = str(req.route_id)
+    route_id_str = str(req.route_id).strip()
+    route_points = route.get("waypoints", [])
 
     base = [
         c for c in all_customers
-        if c["_has_coords"] and c["current_route_id"] == route_id_str
+        if c["_has_coords"]
+        and str(c.get("current_route_id") or "").strip() == route_id_str
     ]
-    nearby = sorted(
-        [c for c in all_customers
-         if c["_has_coords"] and c["current_route_id"] != route_id_str],
-        key=lambda x: x["total_revenue"],
-        reverse=True,
-    )[:50]
+
+    all_other = [
+        c for c in all_customers
+        if c["_has_coords"]
+        and str(c.get("current_route_id") or "").strip() != route_id_str
+    ]
+
+    # BBox filter before top-50 — prevents BLR customers leaking into HYD routes
+    geo_filtered = graphhopper.bbox_filter(all_other, route_points, req.radius_km) \
+                   if route_points else all_other
+    nearby = sorted(geo_filtered, key=lambda x: x["total_revenue"], reverse=True)[:49]
+
+    print(f"[Optimize] route_id='{route_id_str}' → "
+          f"{len(base)} base, {len(nearby)} nearby "
+          f"(from {len(geo_filtered)} geo-filtered, {len(all_other)} total others)")
 
     pool = base + nearby
     if not pool:
@@ -289,8 +414,8 @@ async def optimize_route(req: OptimizeRouteRequest):
         )
 
     depot_pt = (
-        route["waypoints"][0]
-        if route["waypoints"]
+        route_points[0]
+        if route_points
         else {"lat": pool[0]["latitude"], "lng": pool[0]["longitude"]}
     )
     locations = [depot_pt] + [
@@ -313,7 +438,7 @@ async def optimize_route(req: OptimizeRouteRequest):
     optimized = []
 
     for i, indices in enumerate(raw_routes):
-        if len(indices) <= 2:   # depot → depot only, skip
+        if len(indices) <= 2:
             continue
 
         dist_m = sum(
